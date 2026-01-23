@@ -1,0 +1,493 @@
+from hub import motion_sensor, port, light, button
+import hub
+import motor, color, motor_pair, time, math, distance_sensor, runloop, color_sensor
+
+# =========================
+# CONFIGURAÇÕES GERAIS
+# =========================
+
+motor_pair.pair(motor_pair.PAIR_1, port.F, port.E)
+CONFIG = {
+    "circunferencia_pneu": 21.4,
+    "ganho_giro": -2.4,
+    "limite_integral": 80
+}
+
+# =========================
+# FUNÇÕES AUXILIARES
+# =========================
+def wait(segundos):
+    time.sleep(segundos)
+
+def get_yaw():
+    return motion_sensor.tilt_angles()[0] * -0.1
+
+# =========================
+# CLASSES DE CONTROLE PID
+# =========================
+class MoverMotorPID:
+    def __init__(self, setpoint, kp, ki, kd, limite, velocidade_base, porta_motor):
+        self.setpoint = setpoint
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.limite = limite
+        self.velocidade_base = velocidade_base
+        self.porta_motor = porta_motor
+
+    def mover_graus(self, timeout=5):
+        motor.reset_relative_position(self.porta_motor, 0)
+        integral = 0
+        ultimo_erro = 0
+        inicio = time.time()
+
+        while True:
+            if time.time() - inicio > timeout:
+                break
+
+            wait(0.1)
+            erro = self.setpoint - motor.relative_position(self.porta_motor)
+            proporcional = erro * self.kp
+            integral += erro * self.ki
+            integral = max(min(integral, CONFIG["limite_integral"]), -CONFIG["limite_integral"])
+            derivativo = (erro - ultimo_erro) * self.kd
+
+            correcao = int(proporcional + integral + derivativo)
+            correcao = min(max(-self.limite, correcao), self.limite)
+
+            motor.run(self.porta_motor, self.velocidade_base + correcao)
+            ultimo_erro = erro
+
+            if (self.setpoint > 0 and motor.relative_position(self.porta_motor) >= self.setpoint) or \
+            (self.setpoint < 0 and motor.relative_position(self.porta_motor) <= self.setpoint):
+                break
+        motor.stop(self.porta_motor)
+
+# =========================
+# CLASSE DE CURVAS E GIRO
+# =========================
+class VirarPID:
+    def __init__(self, setpoint, kp, ki, kd, limite, velocidade_base):
+        self.setpoint = setpoint
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.limite = limite
+        self.velocidade_base = velocidade_base
+
+    def curva_fechada(self, timeout=5):
+        motion_sensor.reset_yaw(0)
+        ultimo_erro = 0
+        integral = 0
+        inicio = time.time()
+
+        while True:
+            if time.time() - inicio > timeout:
+                break
+
+            erro = self.setpoint - get_yaw()
+            proporcional = self.kp * erro
+            integral += self.ki * erro
+            integral = max(min(integral, CONFIG["limite_integral"]), -CONFIG["limite_integral"])
+            derivativo = self.kd * (erro - ultimo_erro)
+
+            correcao = round(proporcional + derivativo + integral)
+            motor_pair.move_tank(motor_pair.PAIR_1,
+                                self.velocidade_base + correcao,
+                                self.velocidade_base - correcao)
+
+            ultimo_erro = erro
+            if abs(get_yaw() - self.setpoint) <= self.limite:
+                motor_pair.stop(motor_pair.PAIR_1)
+                break
+
+    @staticmethod
+    def virar(graus, kp, ki, kd, limite, velocidade_base):
+        v = VirarPID(graus, kp, ki, kd, limite, velocidade_base)
+        v.curva_fechada()
+
+    @staticmethod
+    def curva_aberta(vel_esq, vel_dir, tempo):
+        motor_pair.move_tank(motor_pair.PAIR_1, vel_esq, vel_dir)
+        wait(tempo)
+        motor_pair.stop(motor_pair.PAIR_1)
+
+# =========================
+# CLASSE PARA ANDAR RETO
+# =========================
+class Andar:
+    def __init__(self, cm, velocidade_base):
+        self.cm = cm
+        self.velocidade_base = velocidade_base
+
+    def andar_reto_corrigido(self):
+        rotacoes_necessarias = self.cm / CONFIG["circunferencia_pneu"]
+        graus = rotacoes_necessarias * 360
+        motor.reset_relative_position(port.E, 0)
+        motion_sensor.reset_yaw(0)
+
+        while abs(motor.relative_position(port.E)) < abs(graus):
+            erro = motion_sensor.tilt_angles()[0] * -1
+            correcao = round(int(erro * CONFIG["ganho_giro"]))
+            motor_pair.move_tank(motor_pair.PAIR_1,
+                                self.velocidade_base + correcao,
+                                self.velocidade_base - correcao)
+        motor_pair.stop(motor_pair.PAIR_1)
+        wait(0.2)
+
+    @staticmethod
+    def andar(cm, velocidade_base):
+        a = Andar(cm, velocidade_base)
+        a.andar_reto_corrigido()
+
+# =========================
+# CLASSE PARA ATTACHMENTS
+# =========================
+class Attachments:
+    @staticmethod
+    def motor_A(posicao, kp, ki, kd, velocidade, limite, timeout=5):
+        motor.reset_relative_position(port.A, 0)
+        integral = 0
+        ultimo_erro = 0
+        inicio = time.time()
+        sentido = 1 if posicao > 0 else -1
+
+        while True:
+            if time.time() - inicio > timeout:
+                print("Timeout motor A")
+                break
+
+            atual = motor.relative_position(port.A)
+            erro = posicao - atual
+            proporcional = kp * erro
+            integral += ki * erro
+            integral = max(min(integral, CONFIG["limite_integral"]), -CONFIG["limite_integral"])
+            derivativo = kd * (erro - ultimo_erro)
+            correcao = proporcional + integral + derivativo
+            correcao = min(max(correcao, -limite), limite)
+
+            motor.run(port.A, round(velocidade * sentido) + correcao)
+            ultimo_erro = erro
+
+            if (sentido > 0 and atual >= posicao) or (sentido < 0 and atual <= posicao):
+                break
+
+            wait(0.05)
+
+        motor.stop(port.A)
+        print("Motor A finalizado na posição:", motor.relative_position(port.A))
+
+    @staticmethod
+    def motor_B(posicao, kp, ki, kd, velocidade, limite, timeout=5):
+        motor.reset_relative_position(port.B, 0)
+        integral = 0
+        ultimo_erro = 0
+        inicio = time.time()
+        sentido = 1 if posicao > 0 else -1
+
+        while True:
+            if time.time() - inicio > timeout:
+                print("Timeout motor B")
+                break
+
+            atual = motor.relative_position(port.B)
+
+            erro = posicao - atual
+            proporcional = kp * erro
+            integral += ki * erro
+            integral = max(min(integral, CONFIG["limite_integral"]), -CONFIG["limite_integral"])
+            derivativo = kd * (erro - ultimo_erro)
+            correcao = proporcional + integral + derivativo
+            correcao = min(max(correcao, -limite), limite)
+
+            motor.run(port.B, velocidade * sentido + correcao)
+            ultimo_erro = erro
+
+            if (sentido > 0 and atual >= posicao) or (sentido < 0 and atual <= posicao):
+                break
+
+            wait(0.05)
+
+        motor.stop(port.B)
+        print("Motor B finalizado na posição:", motor.relative_position(port.B))
+
+
+def curva_aberta(vel_esq, vel_dir, tempo):
+    motor_pair.move_tank(motor_pair.PAIR_1, vel_esq, vel_dir)
+    wait(tempo)
+    motor_pair.stop(motor_pair.PAIR_1)
+
+
+# =========================
+# TRAJETÓRIAS
+# =========================
+class Trajetorias:
+    """Missões específicas."""
+
+    @staticmethod
+    async def saida_1():
+        "Identificar cor."
+        while color_sensor.color(port.C) != color.RED:
+            pass
+
+        Andar.andar(70, 1000)
+        VirarPID.virar(-19, 2.2, 0.001, 1.2, 1, 10)
+        Andar.andar(3.8, 100)
+        wait(0.5)
+        Attachments.motor_A(-280, 2, 0.001, 0.5, 600, 1)
+        VirarPID.virar(-0.5, 1.5, 0.01, 1.2, 1, 10)
+        wait(0.5)
+        Andar.andar(6.2, 500)
+        Andar.andar(-23.2, -800)
+        VirarPID.virar(-58, 2.5, 0.001, 1.2, 1, 10)
+        Andar.andar(-5, -200)
+        Attachments.motor_A(260, 2.2, 0.001, 1.2, 600, 1)
+        wait(0.5)
+        Andar.andar(11.1, 80)
+        wait(0.5)
+        motor.run_for_degrees(port.A, -300, 300)
+        wait(1.5)
+        Andar.andar(-4, -800)
+        VirarPID.virar(-80, 2.5, 0.01, 1.2, 1, 10)
+        Andar.andar(50, 1000)
+
+        vermelha = 1
+
+
+    @staticmethod
+    async def saida_2():
+        "Identifica cor."
+        while color_sensor.color(port.C) != color.YELLOW:
+            pass
+        time.sleep(0.5)
+
+        motor.run_for_degrees(port.B, -1500, 700)
+        Andar.andar(-105, -700)
+        VirarPID.virar(-93, 2.5, 0.001, 1.2, 1, 30)
+        wait(0.5)
+        Andar.andar(11, 400) #1
+        VirarPID.virar(-9, 2.5, 0.001, 1.2, 1, 25)
+        wait(0.2)
+        Andar.andar(2, 300)
+        VirarPID.virar(-7, 2.5, 0.001, 1.2, 1, 25)
+        motor.run_for_degrees(port.B, 1500, 400)
+
+        wait(2.5)
+        Andar.andar(-13, -400) #2
+        motor.run_for_degrees(port.B, -1475, 900)
+        wait(0.5)
+        VirarPID.virar(60, 2.5, 0.001, 1.2, 1, 30)
+        Andar.andar(37.4, 900)
+        wait(1)
+        VirarPID.virar(-15, 2.5, 0.001, 1.2, 1, 25)
+        wait(0.4)
+        motor.run_for_degrees(port.B, 900, 300)
+        wait(0.5)
+        VirarPID.virar(1, 2.5, 0.001, 1.2, 1, 25)
+        wait(0.34)
+        VirarPID.virar(20.5, 2.5, 0.001, 1.2, 1, 25)
+        Andar.andar(-8, -700)
+        wait(0.5)
+        motor.run_for_degrees(port.B, 290, 200, acceleration=200)
+        
+        curva_aberta(-825, -540, 1.1)
+        VirarPID.virar(-135, 2.5, 0.001, 1.2, 1, 30)
+        Andar.andar(-5.7, -500)
+        motor.run_for_degrees(port.A, -290, 200)
+        wait(2)
+        motor.run_for_degrees(port.A, 300, 800)
+        wait(1.75)
+        VirarPID.virar(105, 2.2, 0.001, 1.2, 1, 30)
+        Andar.andar(-60, -1000)
+
+        amarela = 1
+
+    @staticmethod
+    async def saida_3():
+        """Identifica cor e executa a missão 3."""
+        while color_sensor.color(port.C) != color.GREEN:
+            pass
+        time.sleep(0.5)
+
+        motor.run_for_degrees(port.B, -190, 590)
+        Andar.andar(59, 500)
+        wait(0.5)
+        motor.run_for_degrees(port.B, -130, 700)
+        wait(0.8)
+        Andar.andar(-6.7, -500)
+        motor.run_for_degrees(port.B, 330, 750)
+        wait(0.5)
+        VirarPID.virar(-45, 2.5, 0.001, 1.2, 1, 25)
+        Andar.andar(32, 600)
+        wait(0.5)
+        VirarPID.virar(45, 2.5, 0.001, 1.2, 1, 25)
+        wait(1)
+        Andar.andar(19.75, 700)
+        VirarPID.virar(92.5, 2, 0.001, 0.7, 1.2, 25)
+        wait(1.5)
+        Andar.andar(17.1, 300)
+        wait(0.2)
+        VirarPID.virar(-7.5, 2.5, 0.001, 1.2, 1, 10)
+        motor.run_for_degrees(port.A, -3000, -1000)
+        wait(4.2)
+        VirarPID.virar(5.5, 2.5, 0.001, 1.2, 1, 10)
+        Andar.andar(-14, -700)
+        VirarPID.virar(-80, 2.5, 0.001, 1.2, 1, 25)
+        Andar.andar(95, 1000)
+
+        verde = 1
+
+    @staticmethod
+    async def saida_4():
+        """Identifica cor e executa a missão 4."""
+        while color_sensor.color(port.C) != color.BLUE:
+            pass
+
+        Andar.andar(70, 700)
+        motor.run_for_degrees(port.B, -195, 1000)
+        wait(0.5)
+        motor.run_for_degrees(port.B, 160, 800)
+        wait(0.5)
+
+        motor.run_for_degrees(port.B, -160, 1000)
+        wait(0.5)
+        motor.run_for_degrees(port.B, 160, 800)
+        wait(0.5)
+
+        motor.run_for_degrees(port.B, -170, 1000)
+        wait(0.5)
+        motor.run_for_degrees(port.B, 180, 800)
+        wait(0.5)
+
+        motor.run_for_degrees(port.B, -190, 1000)
+        wait(0.5)
+        motor.run_for_degrees(port.B, 220, 800)
+        wait(0.5)
+        Andar.andar(-1, -200)
+        VirarPID.virar(45, 3, 0.001, 1.2, 1, 10)
+        motor.run_for_degrees(port.A, 240, 800)
+        wait(1)
+        Andar.andar(13, 300)
+        VirarPID.virar(46, 3, 0.001, 1.2, 1, 30)
+        wait(0.75)
+        motor.run_for_degrees(port.A, -240, 200)
+        wait(0.5)
+        VirarPID.virar(-45, 3, 0.001, 1.2, 1, 10)
+        Andar.andar(-16.8, -700)
+        VirarPID.virar(-45, 2.2, 0.001, 1.2, 1, 10)
+        Andar.andar(20.5, 300)
+        VirarPID.virar(-50, 2.7, 0.001, 1.2, 1, 10)
+        wait(0.2)
+        Andar.andar(1.5, 100)
+        VirarPID.virar(-25, 2.7, 0.001, 1.2, 1, 10)
+        Andar.andar(-0.5, -100)
+        VirarPID.virar(75, 2.7, 0.001, 1.2, 1, 10)
+        Andar.andar(-85, -1000)
+
+    @staticmethod
+    async def saida_5():
+        """Identifica cor e executa a missão 5."""
+        while color_sensor.color(port.C) != color.WHITE:
+            pass
+        motor.run_for_degrees(port.B, 81, 100)
+        Andar.andar(20.5, 400)
+        VirarPID.virar(-51.5, 2.5, 0.001, 1.2, 1, 10)
+        Andar.andar(23.75, 400)
+        motor.run_for_degrees(port.B, -75, 150)
+        motor.run_for_degrees(port.A, 500, 1000)
+        wait(1)
+        motor.run_for_degrees(port.A, -500, 400)
+        wait(1)
+        Andar.andar(-13, -200)
+        Andar.andar(5, 200)
+        wait(0.75)
+        motor.run_for_degrees(port.B, 101, 100)
+        wait(1)
+        Andar.andar(-8, -300)
+        motor.run_for_degrees(port.B, -85, 200)
+        wait(1)
+        VirarPID.virar(-37, 2.5, 0.001, 1.2, 1, 30)
+        motor.run_for_degrees(port.B, 45, 400)
+        wait(1)
+        Andar.andar(11.5, 400)
+        VirarPID.virar(6, 1, 0.001, 1.2, 1, 1)
+        motor.run_for_degrees(port.B, -1000, 1000)
+        wait(0.5)
+        motor.run_for_degrees(port.B, -50, 200)
+        motor.run_for_degrees(port.A, -220, 400)
+        wait(0.5)
+        Andar.andar(-2.5, 100)
+        timeout = 5
+        motion_sensor.reset_yaw(0)
+        ultimo_erro = 0
+        integral = 0
+        inicio = time.time()
+        kp = 2.5
+        ki = 0.001
+        kd = 1.2
+        setpoint = -80
+        limite = 1
+        while True:
+            if time.time() - inicio > timeout:
+                break
+            erro = setpoint - get_yaw()
+            proporcional = kp * erro
+            integral += ki * erro
+            integral = max(min(integral, CONFIG["limite_integral"]), -CONFIG["limite_integral"])
+            derivativo = kd * (erro - ultimo_erro)
+
+            correcao = round(proporcional + derivativo + integral)
+            motor_pair.move_tank(motor_pair.PAIR_1,
+                                -400,
+                                0)
+
+            ultimo_erro = erro
+            if abs(get_yaw() - setpoint) <= limite:
+                motor_pair.stop(motor_pair.PAIR_1)
+                break
+
+        Andar.andar(10, 1000)
+        VirarPID.virar(-90, 1, 0.001, 1.2, 1, 20)
+        Andar.andar(40, 1000)
+
+
+
+    @staticmethod
+    async def saida_especial():
+
+        while button.pressed(button.LEFT) != True:
+            pass
+
+        Andar.andar(90, 800)
+
+
+# =========================
+# MAIN LOOP
+# =========================
+vermelha = amarela = verde = azul = branco = 0
+
+while True:
+    identified_color = color_sensor.color(port.C)
+
+    if identified_color == color.RED and vermelha == 0:
+        runloop.run(Trajetorias.saida_1())
+        vermelha = 1
+
+    elif identified_color == color.YELLOW and amarela == 0:
+        runloop.run(Trajetorias.saida_2())
+        amarela = 1
+
+    elif identified_color == color.GREEN and verde == 0:
+        runloop.run(Trajetorias.saida_3())
+        verde = 1
+
+    elif identified_color == color.BLUE and azul == 0:
+        runloop.run(Trajetorias.saida_4())
+        azul = 1
+
+    elif identified_color == color.WHITE and branco == 0:
+        runloop.run(Trajetorias.saida_5())
+        branco = 1          
+
+    elif hub.button.pressed != True:
+        runloop.run(Trajetorias.saida_especial())
